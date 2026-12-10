@@ -1,16 +1,19 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the two things that decide how long a result list may be.
-When the store is full one resident is dropped so a burst of distinct requests
-cannot grow it without bound; picking the victim at random keeps admission
-unbiased when the popularity of requests shifts.
+The key of an entry is everything that decides the answer's content: the
+target, the score floor and the limit.  When the store is full the oldest
+resident is dropped, so a burst of distinct requests cannot grow it without
+bound.  The eviction order is deterministic, so a replay of the same request
+stream leaves the store in the same state.
 
-Values are handed back exactly as they were stored.
+Values are handed back exactly as they were stored; callers must not mutate
+them, and the pipeline keeps private copies so a caller that does edit its own
+copy cannot disturb a later answer.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
@@ -18,27 +21,33 @@ class Cache:
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
-        self._data = {}
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec["profile"], spec["min_score"])
+        return (spec["profile"], spec["min_score"], spec["limit"])
 
     def get(self, spec):
         key = self.key_of(spec)
         if key in self._data:
             self.hits += 1
+            self._data.move_to_end(key)
             return self._data[key]
         self.misses += 1
         return None
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = value
+            return
+        if self.capacity <= 0:
+            return
+        while len(self._data) >= self.capacity:
+            self._data.popitem(last=False)
         self._data[key] = value
 
     def stats(self):

@@ -1,20 +1,21 @@
 """Filing and scoring for fields.
 
-Every accepted item is filed under each target profile, so a request can
-walk a short list instead of the whole table.  The score is a plain estimate of
-how well the item survives the target.
+Every accepted item is filed under the target profiles that can hold it, so a
+request can walk a short posting list instead of the whole table.  The score is
+a plain estimate of how well the item survives the target, kept inside the
+documented 0..1000 integer range.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the table is still
-moving.
+Serialisation writes a canonical payload: the items are ordered by their own
+fields, so a batch that arrives in a different order still writes the same
+bytes, and a payload that is read back and written again is byte-identical to
+the original.
 
-One unit is charged per item and target placement.
+One unit is charged per filed placement, when a meter is supplied.
 """
 
 from __future__ import annotations
 
-import json
-import time
+import zlib
 
 from . import Meter
 
@@ -27,20 +28,33 @@ PROFILES = (
 
 PROFILE_BY_NAME = {tgt["name"]: tgt for tgt in PROFILES}
 
-
 SCORE_MAX = 1000
+SCORE_MIN = 0
 
-_MAGIC = "EXT1"
+_MAGIC = b"EXT1\n"
+_MAGIC_TEXT = "EXT1"
+
+# Item kinds, in the order their code is written on the wire.
+KIND_NAMES = ("text", "price", "date")
+KIND_POS = {name: position for position, name in enumerate(KIND_NAMES)}
+
+# The serialised item fields, in wire order.
+_WIRE_FIELDS = ("field", "type", "length", "depth", "hits", "conf")
 
 
 def score_of(record, tgt):
-    """Predicted score for one item at one target."""
-    return round((200 + 6 * ((record["conf"] * 1000) / (tgt["length"] * max(1, record["length"])))), 3)
+    """Predicted score for one item at one target: a clamped integer."""
+    score = 200 + 6 * record["conf"] + record["hits"] // 5 - 20 * record["depth"]
+    if score < SCORE_MIN:
+        return SCORE_MIN
+    if score > SCORE_MAX:
+        return SCORE_MAX
+    return score
 
 
 def feeds(record, tgt):
-    """True when the item can be handled at all."""
-    return True
+    """True when the item fits the target's length and nesting ceilings."""
+    return record["length"] <= tgt["length"] and record["depth"] <= tgt["depth"]
 
 
 def _structure(records, postings):
@@ -53,31 +67,73 @@ def _structure(records, postings):
 
 
 def build(records, meter=None):
-    """File every item under every target; one unit per placement."""
+    """File every fitting item under each target; one unit per placement."""
     meter = meter if meter is not None else Meter()
     postings = {tgt["name"]: [] for tgt in PROFILES}
-    for record in records:
+    for position, record in enumerate(records):
         for tgt in PROFILES:
+            if not feeds(record, tgt):
+                continue
             meter.charge(1)
-            postings[tgt["name"]].append(record["id"])
+            postings[tgt["name"]].append(position)
     return _structure(records, postings)
 
 
+def _canonical(records):
+    """Total order that depends only on the item contents."""
+    return sorted(
+        records,
+        key=lambda record: tuple(record[name] for name in _WIRE_FIELDS),
+    )
+
+
+def _postings_for(records):
+    postings = {tgt["name"]: [] for tgt in PROFILES}
+    for position, record in enumerate(records):
+        for tgt in PROFILES:
+            if feeds(record, tgt):
+                postings[tgt["name"]].append(position)
+    return postings
+
+
 def serialize(index):
-    """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    """Write the index out as canonical bytes."""
+    rows = []
+    for record in _canonical(index["records"]):
+        rows.append(
+            "%s|%d|%d|%d|%d|%d"
+            % (
+                record["field"],
+                KIND_POS[record["type"]],
+                record["length"],
+                record["depth"],
+                record["hits"],
+                record["conf"],
+            )
+        )
+    body = "\n".join(rows).encode("utf-8")
+    return _MAGIC + zlib.compress(body, 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    if not data.startswith(_MAGIC):
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    body = zlib.decompress(data[len(_MAGIC):]).decode("utf-8")
+    records = []
+    for line in body.split("\n"):
+        if not line:
+            continue
+        field, kind_pos, length, depth, hits, conf = line.split("|")
+        records.append(
+            {
+                "id": len(records),
+                "field": field,
+                "type": KIND_NAMES[int(kind_pos)],
+                "length": int(length),
+                "depth": int(depth),
+                "hits": int(hits),
+                "conf": int(conf),
+            }
+        )
+    return _structure(records, _postings_for(records))
